@@ -1,27 +1,42 @@
 import { readdir } from 'node:fs/promises';
 import type { Editor } from '../../src/application/Editor.js';
 import type { CommandPlugin, PluginModule } from '../../src/plugin/api.js';
-import type { DirectoryAccess, DirectoryEntry } from '../../src/domain/Directory.js';
+import type { DirectoryAccess, DirectoryEntry, DirectoryEntryKind } from '../../src/domain/Directory.js';
+
+/** Strategy Pattern (Lecture 11, Comparator): pluggable sorting strategy for directory entries. */
+export interface DirectorySortStrategy {
+  compare(a: DirectoryEntry, b: DirectoryEntry): number;
+}
+
+const KIND_ORDER: Record<DirectoryEntryKind, number> = { directory: 0, file: 1, other: 2 };
+const KIND_TAG: Record<DirectoryEntryKind, string> = { directory: '[DIR] ', file: '[FILE]', other: '[OTHER]' };
+
+export class DefaultDirectorySortStrategy implements DirectorySortStrategy {
+  compare(a: DirectoryEntry, b: DirectoryEntry): number {
+    const kindDiff = KIND_ORDER[a.kind] - KIND_ORDER[b.kind];
+    if (kindDiff !== 0) return kindDiff;
+    return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+  }
+}
 
 export interface DirOptions {
   readonly access?: DirectoryAccess;
   readonly cwd?: () => string;
+  readonly sortStrategy?: DirectorySortStrategy;
 }
 
-const byName = (a: DirectoryEntry, b: DirectoryEntry): number => a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+const DEFAULT_SORT: DirectorySortStrategy = new DefaultDirectorySortStrategy();
 
-/** Renders one directory listing. Kept pure so the command can be tested without a filesystem. */
-export function formatEntries(entries: readonly DirectoryEntry[]): string {
-  const directories = entries.filter(entry => entry.kind === 'directory').sort(byName);
-  const files = entries.filter(entry => entry.kind === 'file').sort(byName);
-  const others = entries.filter(entry => entry.kind === 'other').sort(byName);
-  return [
-    ...directories.map(entry => `[DIR]  ${entry.name}`),
-    ...files.map(entry => `[FILE] ${entry.name}`),
-    ...others.map(entry => `[OTHER] ${entry.name}`),
-  ].join('\n') || '(empty directory)';
+/** Renders one directory listing using the provided Strategy (Lecture 11: method-parameter strategy). */
+export function formatEntries(
+  entries: readonly DirectoryEntry[],
+  sortStrategy: DirectorySortStrategy = DEFAULT_SORT,
+): string {
+  const sorted = [...entries].sort((a, b) => sortStrategy.compare(a, b));
+  return sorted.map(entry => `${KIND_TAG[entry.kind]} ${entry.name}`).join('\n') || '(empty directory)';
 }
 
+/** Object Adapter (Lecture 10): adapts node:fs/promises readdir to DirectoryAccess Target. */
 export class FileSystemDirectoryAccess implements DirectoryAccess {
   async list(path: string): Promise<DirectoryEntry[]> {
     try {
@@ -42,15 +57,16 @@ export class DirCommand implements CommandPlugin {
   constructor(
     private readonly access: DirectoryAccess = new FileSystemDirectoryAccess(),
     private readonly cwd: () => string = () => process.cwd(),
+    private readonly sortStrategy: DirectorySortStrategy = DEFAULT_SORT,
   ) {}
   async execute(_editor: Editor, args: string[]): Promise<string> {
     if (args.length) throw new Error('usage: dir');
-    return formatEntries(await this.access.list(this.cwd()));
+    return formatEntries(await this.access.list(this.cwd()), this.sortStrategy);
   }
 }
 
 export function createDirCommand(options: DirOptions = {}): CommandPlugin {
-  return new DirCommand(options.access, options.cwd);
+  return new DirCommand(options.access, options.cwd, options.sortStrategy);
 }
 
 export function createDirPlugin(defaults: DirOptions = {}): PluginModule {
@@ -62,7 +78,8 @@ export function createDirPlugin(defaults: DirOptions = {}): PluginModule {
         ?? new FileSystemDirectoryAccess();
       const configuredCwd = options?.cwd;
       const cwd = typeof configuredCwd === 'string' ? (() => configuredCwd) : defaults.cwd ?? (() => process.cwd());
-      ctx.commands.register(new DirCommand(access, cwd));
+      const sortStrategy = (options?.sortStrategy as DirectorySortStrategy | undefined) ?? defaults.sortStrategy ?? DEFAULT_SORT;
+      ctx.commands.register(new DirCommand(access, cwd, sortStrategy));
     },
   };
 }

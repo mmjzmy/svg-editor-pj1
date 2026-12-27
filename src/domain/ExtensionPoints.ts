@@ -8,11 +8,11 @@ export interface ShapeProvider {
   fromAttributes?(id: string, attributes: Record<string, string>, text: string): Shape;
 }
 
-/** Gives an attribute a domain meaning for a particular shape. */
+/** Gives an attribute a domain meaning for a particular shape (Strategy Pattern). */
 export interface AttributeHandler {
   readonly name: string;
   handles(shape: Shape, attr: string): boolean;
-  apply(shape: Shape, value: string): void;
+  apply(shape: Shape, value: string, attr?: string): void;
   /** Optional previous-value capture used for undo messages. */
   capture?(shape: Shape, attr: string): string | undefined;
   /** Optional domain-specific success message. */

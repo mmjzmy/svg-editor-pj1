@@ -1,21 +1,26 @@
-import type { EditorEvent } from '../../src/application/Editor.js';
 import type { SvgDocument } from '../../src/domain/SvgDocument.js';
 import type { Shape } from '../../src/domain/Shape.js';
-import type { PluginModule, TreeDecorator, TreeDecoratorContext } from '../../src/plugin/api.js';
+import type { EditorEvent, EditorObserver, PluginModule, TreeDecorator, TreeDecoratorContext } from '../../src/plugin/api.js';
 
 /**
- * Marks rows whose content differs from the last saved/loaded document.
- * The baseline is instance state, and signatures include descendants, so a
- * changed child also marks its ancestors.
+ * ConcreteObserver (Observer Pattern, Lecture 04) + TreeDecorator rule (Lecture 05):
+ * Explicitly implements EditorObserver to snapshot baseline content on init/read/save.
+ * Instance-scoped state ensures multiple editors remain isolated.
  */
-class ModifiedStarDecorator implements TreeDecorator {
+export class ModifiedStarDecorator implements TreeDecorator, EditorObserver {
   readonly name = 'modified-star';
   #baseline = new Map<string, string>();
   #rootBaseline = '';
 
+  update(event: EditorEvent): void {
+    if (event.type === 'save' || event.type === 'read' || event.type === 'init') {
+      this.snapshot(event.document);
+    }
+  }
+
   snapshot(document: SvgDocument): void {
     this.#baseline.clear();
-    for (const shape of document.shapes) this.#baseline.set(shape.id, this.signature(shape));
+    for (const shape of document) this.#baseline.set(shape.id, this.signature(shape));
     this.#rootBaseline = this.rootSignature(document);
   }
 
@@ -45,11 +50,7 @@ const module: PluginModule = {
     const editor = ctx.editor;
     if (!editor) return;
     if (editor.hasDocument) decorator.snapshot(editor.document);
-    editor.on((event: EditorEvent) => {
-      if (event.type === 'save' || event.type === 'read' || event.type === 'init') {
-        decorator.snapshot(event.document);
-      }
-    });
+    editor.attach(decorator);
   },
 };
 

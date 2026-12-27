@@ -3,10 +3,9 @@ import { readFile as readFileAsync } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import type { Editor } from '../application/Editor.js';
-import type { PluginContext, PluginContributes, PluginModule } from './api.js';
+import type { Editor, EditorEvent, EditorObserver } from '../application/Editor.js';
+import type { AttributeHandler, CommandPlugin, PluginContext, PluginContributes, PluginModule, ShapeProvider, TreeDecorator } from './api.js';
 import { PluginRegistry } from './Registry.js';
-import type { PluginRegistrySnapshot } from './Registry.js';
 import { ShapeFactory } from '../domain/ShapeFactory.js';
 
 export type PluginSpec = {
@@ -27,8 +26,12 @@ type Registered = Record<Category, string[]>;
 const requireFromHere = createRequire(import.meta.url);
 
 /**
- * Assembly-side loader. It knows only module specifiers, the public plugin
- * contract, and the registries; it never names a concrete plugin.
+ * Assembly-side loader using Staged Registration (Lecture 04/08/14):
+ * - Collects all registrations into isolated staging buffers during activate()
+ *   instead of mutating live tables prematurely.
+ * - Tracks EditorObserver subscriptions so failed activations automatically detach
+ *   all listeners (preventing Lapsed Listener leaks).
+ * - Publishes atomically only after activation succeeds and contributes match.
  */
 export class PluginLoader {
   constructor(
@@ -67,54 +70,124 @@ export class PluginLoader {
     return this.activateModule(mod, spec, await this.packageMetaOf(spec.module, target));
   }
 
-  /** Code assembly path: activate an already-imported module through the same validation. */
+  /** Code assembly path: activate an already-imported module through the same staged validation. */
   async loadModule(mod: PluginModule, label: string, options?: Record<string, unknown>): Promise<string[]> {
     return this.activateModule(mod, { module: label, options });
   }
 
   private async activateModule(mod: PluginModule, spec: PluginSpec, meta?: PackageMeta): Promise<string[]> {
     const name = meta?.name ?? mod.manifest?.name ?? spec.module;
-    const factorySnapshot = this.factory.snapshot();
-    const registrySnapshot = this.registry.snapshot();
+    const stagedShapes: ShapeProvider[] = [];
+    const stagedCommands: CommandPlugin[] = [];
+    const stagedDecorators: TreeDecorator[] = [];
+    const stagedAttributes: AttributeHandler[] = [];
     const registered: Registered = { shapes: [], commands: [], decorators: [], attributes: [] };
-    const context: PluginContext = {
-      factory: { register: provider => { this.factory.register(provider); registered.shapes.push(provider.name); } },
-      commands: { register: command => { this.registry.registerCommand(command); registered.commands.push(command.name); } },
-      tree: { register: decorator => { this.registry.registerDecorator(decorator); registered.decorators.push(decorator.name); } },
-      attributes: { register: handler => { this.registry.registerAttribute(handler); registered.attributes.push(handler.name); } },
-      editor: this.editor,
+    const cleanups: Array<() => void> = [];
+    let closed = false;
+
+    const assertOpen = (): void => {
+      if (closed) throw new Error(`plugin context already closed: ${name}`);
     };
+
+    const scopedEditor = this.editor ? this.wrapEditor(this.editor, cleanups) : undefined;
+
+    const context: PluginContext = {
+      factory: {
+        register: provider => {
+          assertOpen();
+          if (this.factory.has(provider.name) || stagedShapes.some(p => p.name === provider.name)) {
+            throw new Error(`duplicate registration: shapes/${provider.name}`);
+          }
+          stagedShapes.push(provider);
+          registered.shapes.push(provider.name);
+        },
+      },
+      commands: {
+        register: command => {
+          assertOpen();
+          if (this.registry.commands.has(command.name) || stagedCommands.some(c => c.name === command.name)) {
+            throw new Error(`duplicate registration: commands/${command.name}`);
+          }
+          stagedCommands.push(command);
+          registered.commands.push(command.name);
+        },
+      },
+      tree: {
+        register: decorator => {
+          assertOpen();
+          if (this.registry.decorators.some(d => d.name === decorator.name) || stagedDecorators.some(d => d.name === decorator.name)) {
+            throw new Error(`duplicate registration: decorators/${decorator.name}`);
+          }
+          stagedDecorators.push(decorator);
+          registered.decorators.push(decorator.name);
+        },
+      },
+      attributes: {
+        register: handler => {
+          assertOpen();
+          if (this.registry.attributes.some(h => h.name === handler.name) || stagedAttributes.some(h => h.name === handler.name)) {
+            throw new Error(`duplicate registration: attributes/${handler.name}`);
+          }
+          stagedAttributes.push(handler);
+          registered.attributes.push(handler.name);
+        },
+      },
+      editor: scopedEditor,
+    };
+
+    const detachAll = (): void => {
+      for (const unsubscribe of cleanups) unsubscribe();
+      cleanups.length = 0;
+    };
+
     try {
       await mod.activate(context, spec.options);
     } catch (error) {
-      this.rollback(factorySnapshot, registrySnapshot);
+      closed = true;
+      detachAll();
       const reason = message(error);
       if (reason.startsWith('duplicate registration: ')) return [`error: ${reason}`];
       return [`error: plugin failed to activate: ${name} (${reason})`];
     }
+
+    closed = true;
     const declared = meta?.contributes ?? contributesOf(mod);
     if (!sameContributes(declared, registered)) {
-      this.rollback(factorySnapshot, registrySnapshot);
+      detachAll();
       return [`error: plugin manifest mismatch: ${name} (declared: ${format(declared)}; registered: ${format(registered)})`];
     }
+
+    // Atomic commit to live registries after all checks pass.
+    for (const provider of stagedShapes) this.factory.register(provider);
+    for (const command of stagedCommands) this.registry.registerCommand(command);
+    for (const decorator of stagedDecorators) this.registry.registerDecorator(decorator);
+    for (const handler of stagedAttributes) this.registry.registerAttribute(handler);
     return [];
   }
 
-  private rollback(factorySnapshot: ReadonlyMap<string, unknown>, registrySnapshot: PluginRegistrySnapshot): void {
-    this.factory.restore(factorySnapshot);
-    this.registry.restore(registrySnapshot);
+  /** Wraps Editor subscription methods so failed plugin activations detach all registered observers. */
+  private wrapEditor(editor: Editor, cleanups: Array<() => void>): Editor {
+    return new Proxy(editor, {
+      get(target, prop) {
+        if (prop === 'attach') {
+          return (observer: EditorObserver): void => {
+            target.attach(observer);
+            cleanups.push(() => target.detach(observer));
+          };
+        }
+        if (prop === 'on') {
+          return (listener: (event: EditorEvent) => void): (() => void) => {
+            const unsubscribe = target.on(listener);
+            cleanups.push(unsubscribe);
+            return unsubscribe;
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
   }
 
-  /**
-   * Returns an import target only when the top-level module itself can be
-   * located. A missing dependency inside an existing module is a load failure,
-   * not a top-level "not found".
-   */
-  /**
-   * Reads the nearest package.json for a module file. Relative plugin folders
-   * declare contributes there; data URLs and inline modules fall back to the
-   * module manifest.
-   */
   private async packageMetaOf(spec: string, target: string): Promise<PackageMeta | undefined> {
     let file: string | undefined;
     if (target.startsWith('file://')) {

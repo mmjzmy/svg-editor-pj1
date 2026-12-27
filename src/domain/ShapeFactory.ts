@@ -1,69 +1,22 @@
-import { Shape } from './Shape.js';
-import { Rect } from './Rect.js';
-import { Circle } from './Circle.js';
-import { Ellipse } from './Ellipse.js';
-import { Line } from './Line.js';
-import { TextShape } from './TextShape.js';
-import { Group } from './Group.js';
-import { Numbers } from './Numbers.js';
+import type { Shape } from './Shape.js';
 import type { ShapeProvider } from './ExtensionPoints.js';
+import { builtInShapeProviders } from './BuiltInShapeProviders.js';
 
-type Definition = {
-  keys: readonly string[];
-  optionalStyle?: string;
-  build: (id: string, values: string[]) => Shape;
-};
-
-/** The six built-in types go through the same register() path as plugins. */
-class BuiltInProvider implements ShapeProvider {
-  constructor(readonly name: string, private readonly definition: Definition) {}
-
-  create(id: string, params: string[]): Shape {
-    const definition = this.definition;
-    if (params.length < definition.keys.length || params.length > definition.keys.length + (definition.optionalStyle ? 1 : 0)) {
-      throw new Error(`invalid parameters for ${this.name}: expected ${definition.keys.join(' ') || 'no geometry'}${definition.optionalStyle ? ` [${definition.optionalStyle}]` : ''}`);
-    }
-    const shape = definition.build(id, params);
-    const style = params[definition.keys.length];
-    if (style !== undefined && definition.optionalStyle) shape.setAttribute(definition.optionalStyle, style);
-    return shape;
-  }
-
-  fromAttributes(id: string, attributes: Record<string, string>, content: string): Shape {
-    const definition = this.definition;
-    const params = definition.keys.map(key => key === 'text' ? content : attributes[key] ?? '0');
-    const shape = definition.build(id, params);
-    for (const [key, value] of Object.entries(attributes)) {
-      if (key === 'id' || definition.keys.includes(key)) continue;
-      if (['fill', 'stroke', 'stroke-width'].includes(key)) shape.setAttribute(key, value);
-      else shape.preserveAttribute(key, value);
-    }
-    return shape;
-  }
-}
-
-function builtInProviders(): BuiltInProvider[] {
-  return [
-    new BuiltInProvider('rect', { keys: ['x', 'y', 'width', 'height'], optionalStyle: 'fill',
-      build: (id, p) => new Rect(id, Numbers.parse(p[0]!), Numbers.parse(p[1]!), Numbers.parse(p[2]!), Numbers.parse(p[3]!)) }),
-    new BuiltInProvider('circle', { keys: ['cx', 'cy', 'r'], optionalStyle: 'fill',
-      build: (id, p) => new Circle(id, Numbers.parse(p[0]!), Numbers.parse(p[1]!), Numbers.parse(p[2]!)) }),
-    new BuiltInProvider('ellipse', { keys: ['cx', 'cy', 'rx', 'ry'], optionalStyle: 'fill',
-      build: (id, p) => new Ellipse(id, Numbers.parse(p[0]!), Numbers.parse(p[1]!), Numbers.parse(p[2]!), Numbers.parse(p[3]!)) }),
-    new BuiltInProvider('line', { keys: ['x1', 'y1', 'x2', 'y2'], optionalStyle: 'stroke',
-      build: (id, p) => new Line(id, Numbers.parse(p[0]!), Numbers.parse(p[1]!), Numbers.parse(p[2]!), Numbers.parse(p[3]!)) }),
-    new BuiltInProvider('text', { keys: ['x', 'y', 'text'],
-      build: (id, p) => new TextShape(id, Numbers.parse(p[0]!), Numbers.parse(p[1]!), p[2]!) }),
-    new BuiltInProvider('g', { keys: [], build: id => new Group(id) }),
-  ];
-}
-
-/** The only shape-name dispatch point. Built-ins and plugins both use register(). */
+/**
+ * Factory / Registry dispatcher (OCP & DIP, Lectures 13-14):
+ * Knows only the abstract ShapeProvider contract. Concrete built-in shape
+ * definitions are separated into BuiltInShapeProviders.ts.
+ */
 export class ShapeFactory {
   readonly #definitions = new Map<string, ShapeProvider>();
 
-  constructor() {
-    for (const provider of builtInProviders()) this.register(provider);
+  constructor(providers: readonly ShapeProvider[] = builtInShapeProviders()) {
+    for (const provider of providers) this.register(provider);
+  }
+
+  /** Creates an empty factory with zero pre-registered shapes for micro-kernel or isolated testing. */
+  static empty(): ShapeFactory {
+    return new ShapeFactory([]);
   }
 
   register(provider: ShapeProvider): void {
@@ -73,11 +26,11 @@ export class ShapeFactory {
 
   has(type: string): boolean { return this.#definitions.has(type); }
 
-  snapshot(): ReadonlyMap<string, unknown> { return new Map(this.#definitions); }
+  snapshot(): ReadonlyMap<string, ShapeProvider> { return new Map(this.#definitions); }
 
-  restore(snapshot: ReadonlyMap<string, unknown>): void {
+  restore(snapshot: ReadonlyMap<string, ShapeProvider>): void {
     this.#definitions.clear();
-    for (const [name, definition] of snapshot) this.#definitions.set(name, definition as ShapeProvider);
+    for (const [name, definition] of snapshot) this.#definitions.set(name, definition);
   }
 
   create(type: string, id: string, params: string[]): Shape {
