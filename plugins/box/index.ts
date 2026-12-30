@@ -19,7 +19,7 @@ class Box extends Group {
     return { ...super.attributes, 'data-kind': 'box' };
   }
   override clone(): Box {
-    const copy = new Box(this.id);
+    const copy = this.copyInto(new Box(this.id));
     for (const child of this.children) copy.insert(child.clone());
     return copy;
   }

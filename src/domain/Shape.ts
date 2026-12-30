@@ -1,5 +1,12 @@
 import { Numbers } from './Numbers.js';
 import type { Group } from './Group.js';
+import type { ShapeVisitor } from './ShapeVisitor.js';
+
+const EMPTY_ITERATOR: Iterator<Shape> = {
+  next(): IteratorResult<Shape> { return { value: undefined, done: true }; },
+};
+
+export type GeometrySnapshot = ReadonlyMap<string, ReadonlyMap<string, number>>;
 
 export abstract class Shape {
   readonly #id: string;
@@ -26,11 +33,27 @@ export abstract class Shape {
   abstract clone(): Shape;
   abstract summary(): string;
 
+  /** Visitor Pattern (Lecture 03): double dispatch onto leaf role. */
+  accept(visitor: ShapeVisitor): void { visitor.visitLeaf(this); }
+
+  /** Iterator + Composite Null Object (Lectures 06-07): leaves yield no children. */
+  childIterator(): Iterator<Shape> { return EMPTY_ITERATOR; }
+
+  /** Captures minimal local geometry state keyed by shape id for incremental undo/redo (Lecture 08). */
+  captureGeometry(target = new Map<string, ReadonlyMap<string, number>>()): Map<string, ReadonlyMap<string, number>> {
+    target.set(this.#id, new Map(this.#geometry));
+    return target;
+  }
+
+  /** Restores previously captured geometry state without full-document cloning. */
+  restoreGeometry(snapshot: GeometrySnapshot): void {
+    const saved = snapshot.get(this.#id);
+    if (!saved) return;
+    for (const [key, value] of saved) this.#geometry.set(key, value);
+  }
+
   /** Default creation message; composite providers may describe derived children. */
   creationSummary(): string { return `${this.label} created`; }
-
-  /** Error text used when a container refuses ungroup. */
-  ungroupErrorMessage(id: string): string { return `cannot ungroup ${id}`; }
 
   /** Called by the codec after children are attached; composite providers may validate invariants. */
   afterRead(): void {}

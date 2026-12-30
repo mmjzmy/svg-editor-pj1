@@ -1,8 +1,14 @@
 import { Group } from './Group.js';
 import { Shape } from './Shape.js';
 import { Numbers } from './Numbers.js';
+import { ShapeIterator } from './ShapeIterator.js';
+import type { ShapeVisitor } from './ShapeVisitor.js';
 
-export class SvgDocument {
+/**
+ * ConcreteAggregate (Iterator Pattern, Lecture 07) & Document Root (Composite, Lecture 06).
+ * Implements Iterable<Shape> via lazy pre-order ShapeIterator and supports Visitor traversal.
+ */
+export class SvgDocument implements Iterable<Shape> {
   #width: number;
   #height: number;
   readonly #root: Group;
@@ -18,15 +24,26 @@ export class SvgDocument {
   get height(): number { return this.#height; }
   get root(): Group { return this.#root; }
   get rootAttributes(): Readonly<Record<string, string>> { return { ...this.#rootAttributes }; }
-  get shapes(): readonly Shape[] {
-    const result: Shape[] = [];
-    const visit = (shape: Shape): void => {
-      result.push(shape);
-      shape.children.forEach(visit);
-    };
-    this.root.children.forEach(visit);
-    return result;
+
+  /** Iterator Pattern (Lecture 07): creates a lazy pre-order iterator over all shapes in the document. */
+  createIterator(): ShapeIterator {
+    return new ShapeIterator(this.#root.childIterator());
   }
+
+  [Symbol.iterator](): ShapeIterator {
+    return this.createIterator();
+  }
+
+  /** Visitor Pattern (Lecture 03): accepts a ShapeVisitor across all top-level shapes and their subtrees. */
+  accept(visitor: ShapeVisitor): void {
+    for (const child of this.#root.children) child.accept(visitor);
+  }
+
+  /** Convenience snapshot view materialized from the lazy iterator. */
+  get shapes(): readonly Shape[] {
+    return [...this];
+  }
+
   clone(): SvgDocument { return new SvgDocument(this.width, this.height, this.root.clone(), this.#rootAttributes); }
   resize(width: number, height: number): void {
     Numbers.positive(width, 'canvas width'); Numbers.positive(height, 'canvas height');
@@ -35,29 +52,36 @@ export class SvgDocument {
     delete this.#rootAttributes.viewBox;
   }
   find(id: string): Shape {
-    const shape = this.shapes.find(node => node.id === id);
-    if (!shape) throw new Error(`no such shape: ${id}`);
-    return shape;
+    for (const node of this) {
+      if (node.id === id) return node;
+    }
+    throw new Error(`no such shape: ${id}`);
   }
   container(id: string): Group {
-    const shape = this.shapes.find(node => node.id === id);
+    let shape: Shape | undefined;
+    for (const node of this) {
+      if (node.id === id) { shape = node; break; }
+    }
     if (!shape) throw new Error(`no such container: ${id}`);
     const group = shape.asContainer();
     if (!group) throw new Error(`not a container: ${id}`);
     return group;
   }
   parent(shape: Shape): Group {
-    const result = [this.root, ...this.shapes.flatMap(node => node.asContainer() ?? [])]
-      .find(group => group.children.includes(shape));
-    if (!result) throw new Error(`no parent: ${shape.id}`);
-    return result;
+    if (this.root.children.includes(shape)) return this.root;
+    for (const node of this) {
+      const group = node.asContainer();
+      if (group && group.children.includes(shape)) return group;
+    }
+    throw new Error(`no parent: ${shape.id}`);
   }
   assertAvailable(id: string): void {
-    if (this.shapes.some(node => node.id === id) || this.#rootAttributes.id === id) {
-      throw new Error(`id already exists: ${id}`);
+    if (this.#rootAttributes.id === id) throw new Error(`id already exists: ${id}`);
+    for (const node of this) {
+      if (node.id === id) throw new Error(`id already exists: ${id}`);
     }
   }
-  add(shape: Shape, parent = this.root): void {
+  add(shape: Shape, parent = this.root, index?: number): void {
     const ids = new Set<string>();
     const validate = (node: Shape): void => {
       this.assertAvailable(node.id);
@@ -66,12 +90,17 @@ export class SvgDocument {
       node.children.forEach(validate);
     };
     validate(shape);
-    parent.insert(shape);
+    parent.insert(shape, index);
   }
   delete(id: string): Shape {
+    return this.deleteWithLocation(id).shape;
+  }
+  /** Deletes a shape and returns its former parent & index for O(1) incremental undo (Lecture 08). */
+  deleteWithLocation(id: string): { shape: Shape; parent: Group; index: number } {
     const shape = this.find(id);
-    this.parent(shape).remove(shape);
-    return shape;
+    const parent = this.parent(shape);
+    const index = parent.remove(shape);
+    return { shape, parent, index };
   }
   group(id: string, ids: string[]): Group {
     this.assertAvailable(id);
@@ -111,19 +140,25 @@ export class SvgDocument {
     children.forEach((node, offset) => { group.remove(node); parent.insert(node, index + offset); });
     return children.length;
   }
-  addTo(groupId: string, id: string): void {
+  addTo(groupId: string, id: string): { oldParent: Group; oldIndex: number } {
     const group = this.container(groupId);
     const shape = this.find(id);
     if (shape === group || shape.asContainer()?.contains(group)) {
       throw new Error(`cannot group a container into its own descendant: ${id}`);
     }
-    this.parent(shape).remove(shape);
+    const oldParent = this.parent(shape);
+    const oldIndex = oldParent.remove(shape);
     group.insert(shape);
+    return { oldParent, oldIndex };
   }
   reorder(id: string, front: boolean): void {
+    this.reorderWithIndex(id, front);
+  }
+  /** Reorders a shape within its current parent without triggering removal guards (LSP fix). */
+  reorderWithIndex(id: string, front: boolean): { parent: Group; oldIndex: number } {
     const shape = this.find(id);
     const parent = this.parent(shape);
-    parent.remove(shape);
-    parent.insert(shape, front ? parent.children.length : 0);
+    const oldIndex = parent.reorderChild(shape, front);
+    return { parent, oldIndex };
   }
 }

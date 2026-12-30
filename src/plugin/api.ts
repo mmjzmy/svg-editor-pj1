@@ -2,6 +2,8 @@ import type { Editor } from '../application/Editor.js';
 import type { ShapeProvider, AttributeHandler, TreeDecorator } from '../domain/ExtensionPoints.js';
 
 export type { ShapeProvider, AttributeHandler, TreeDecorator, TreeDecoratorContext } from '../domain/ExtensionPoints.js';
+export type { ShapeVisitor } from '../domain/ShapeVisitor.js';
+export type { EditorEvent, EditorEventType, EditorObserver, EditorSubject } from '../application/EditorObserver.js';
 
 export interface CommandPlugin {
   readonly name: string;
@@ -27,7 +29,7 @@ export interface PluginContext {
   readonly commands: { register(plugin: CommandPlugin): void };
   readonly tree: { register(decorator: TreeDecorator): void };
   readonly attributes: { register(handler: AttributeHandler): void };
-  /** Present when the host has an editor; decorators may subscribe to save/load events. */
+  /** Present when the host has an editor; observers attached here are automatically detached on failed activation. */
   readonly editor?: Editor;
 }
 
